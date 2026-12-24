@@ -1,15 +1,16 @@
 # Builds HBMAME.app for macOS as a universal app (Apple Silicon + Intel) from
-# upstream HBMAME: SDL3.framework bundled, signed with the Developer ID,
-# notarized and stapled, delivered as a signed, notarized and stapled installer
-# package (.pkg). The installer copies the app to /Applications and sets up
-# ~/Library/Application Support/hbmame (scripts in macos/preinstall, postinstall).
+# upstream HBMAME as a native macOS build (OSD=mac: Cocoa, Metal, GameController,
+# no SDL), signed with the Developer ID, notarized and stapled, delivered as a
+# signed, notarized and stapled installer package (.pkg). The installer copies
+# the app to /Applications and sets up ~/Library/Application Support/hbmame
+# (scripts in macos/preinstall, postinstall).
 #
 # Runs ONLY when started by hand: Actions tab -> "macOS release build" -> Run workflow.
 # The app and installer files (Info.plist, icon, entitlements, install scripts)
 # come from macos/ in this repo.
 #
 # Jobs:
-#   prepare  - pins the exact upstream commit and SDL version for all other jobs
+#   prepare  - pins the exact upstream commit for all other jobs
 #   build    - compiles hbmame twice in parallel: arm64 and x86_64 (Intel runner)
 #   package  - merges both into one universal binary (lipo), builds, signs and
 #              notarizes the app and the installer, optionally publishes the release
@@ -39,10 +40,6 @@ on:
         description: 'Mark the release as pre-release'
         type: boolean
         default: true
-      sdl_version:
-        description: 'SDL3 version, e.g. 3.2.24 (empty = newest SDL 3 release)'
-        required: false
-        default: ''
 
 permissions:
   contents: write   # needed only for creating the release
@@ -58,7 +55,6 @@ jobs:
     outputs:
       sha: ${{ steps.pin.outputs.sha }}
       label: ${{ steps.pin.outputs.label }}
-      sdl_tag: ${{ steps.pin.outputs.sdl_tag }}
     steps:
     - name: Check inputs
       run: |
@@ -71,7 +67,7 @@ jobs:
           fi
         fi
 
-    - name: Pin upstream commit and SDL version
+    - name: Pin upstream commit
       id: pin
       env:
         GH_TOKEN: ${{ github.token }}
@@ -92,18 +88,9 @@ jobs:
         LABEL="${{ inputs.release_tag }}"
         [ -z "$LABEL" ] && LABEL="${SHA:0:9}"
 
-        if [ -n "${{ inputs.sdl_version }}" ]; then
-          SDL_TAG="release-${{ inputs.sdl_version }}"
-        else
-          # newest non-prerelease SDL 3 release (SDL 2 releases are skipped)
-          SDL_TAG=$(gh api 'repos/libsdl-org/SDL/releases?per_page=40' \
-                    -q '[.[] | select(.tag_name | startswith("release-3.")) | select(.prerelease | not)][0].tag_name')
-        fi
-
-        echo "Building $REPO @ $REF ($SHA) with SDL $SDL_TAG"
+        echo "Building $REPO @ $REF ($SHA)"
         echo "sha=$SHA" >> "$GITHUB_OUTPUT"
         echo "label=$LABEL" >> "$GITHUB_OUTPUT"
-        echo "sdl_tag=$SDL_TAG" >> "$GITHUB_OUTPUT"
 
   # ---------------------------------------------------------------------------
   build:
@@ -127,35 +114,22 @@ jobs:
         fetch-depth: 1
         path: src
 
-    - name: Install SDL3.framework into /Library/Frameworks
-      env:
-        GH_TOKEN: ${{ github.token }}
-        SDL_TAG: ${{ needs.prepare.outputs.sdl_tag }}
-      run: |
-        gh release download "$SDL_TAG" --repo libsdl-org/SDL --pattern 'SDL3-*.dmg' --dir "$RUNNER_TEMP"
-        hdiutil attach "$RUNNER_TEMP"/SDL3-*.dmg -nobrowse -readonly -mountpoint "$RUNNER_TEMP/sdl3"
-        # the DMG ships an .xcframework; install only its macOS slice (universal)
-        FW=$(find "$RUNNER_TEMP/sdl3" -maxdepth 4 -type d -path '*macos*' -name SDL3.framework | head -1)
-        [ -z "$FW" ] && { echo "::error::macOS SDL3.framework not found in DMG"; exit 1; }
-        sudo ditto "$FW" /Library/Frameworks/SDL3.framework
-        hdiutil detach "$RUNNER_TEMP/sdl3"
-        ls /Library/Frameworks/SDL3.framework/Headers/SDL.h
-        lipo -archs /Library/Frameworks/SDL3.framework/SDL3
-
     - name: Build HBMAME (${{ matrix.arch }})
       working-directory: src
-      # USE_LIBSDL=0: without it the build silently switches to Homebrew's SDL3
-      #   whenever it can find one (the runners have Homebrew).
-      # SDL_FRAMEWORK_PATH: the default points inside SDL3.xcframework; this uses
-      #   /Library/Frameworks/SDL3.framework for headers and linking.
-      run: make REGENIE=1 USE_LIBSDL=0 SDL_FRAMEWORK_PATH=/Library/Frameworks/ -j$(sysctl -n hw.ncpu) TARGET=hbmame
+      # OSD=mac: native macOS build (Cocoa windows and fullscreen, Metal,
+      #   GameController/IOKit input, CoreAudio), no SDL needed.
+      run: make REGENIE=1 OSD=mac -j$(sysctl -n hw.ncpu) TARGET=hbmame
 
     - name: Check architecture, linking, minimum macOS version, drivers; strip
       working-directory: src
       run: |
         lipo -archs hbmame
         [ "$(lipo -archs hbmame)" = "${{ matrix.arch }}" ] || { echo "::error::unexpected architecture"; exit 1; }
-        otool -L hbmame | grep -i sdl
+        otool -L hbmame
+        # native build: SDL must not be linked
+        if otool -L hbmame | grep -qi sdl; then
+          echo "::error::hbmame is linked against SDL (expected a native OSD=mac build)"; exit 1
+        fi
         # Homebrew lives in /opt/homebrew (Apple Silicon) or /usr/local (Intel)
         if otool -L hbmame | grep -qE '/opt/homebrew|/usr/local'; then
           echo "::error::hbmame is linked against Homebrew libraries"; exit 1
@@ -210,18 +184,6 @@ jobs:
         merge-multiple: true
         path: bin
 
-    - name: Install SDL3.framework into /Library/Frameworks
-      env:
-        GH_TOKEN: ${{ github.token }}
-        SDL_TAG: ${{ needs.prepare.outputs.sdl_tag }}
-      run: |
-        gh release download "$SDL_TAG" --repo libsdl-org/SDL --pattern 'SDL3-*.dmg' --dir "$RUNNER_TEMP"
-        hdiutil attach "$RUNNER_TEMP"/SDL3-*.dmg -nobrowse -readonly -mountpoint "$RUNNER_TEMP/sdl3"
-        FW=$(find "$RUNNER_TEMP/sdl3" -maxdepth 4 -type d -path '*macos*' -name SDL3.framework | head -1)
-        [ -z "$FW" ] && { echo "::error::macOS SDL3.framework not found in DMG"; exit 1; }
-        sudo ditto "$FW" /Library/Frameworks/SDL3.framework
-        hdiutil detach "$RUNNER_TEMP/sdl3"
-
     - name: Create universal binary
       run: |
         ls -la bin
@@ -250,7 +212,7 @@ jobs:
     - name: Assemble HBMAME.app
       run: |
         C="$APP/Contents"
-        mkdir -p "$C/MacOS" "$C/Frameworks" "$C/Resources"
+        mkdir -p "$C/MacOS" "$C/Resources"
 
         # program (main executable: plain upstream hbmame), Info.plist, icon
         cp hbmame "$C/MacOS/hbmame"
@@ -266,22 +228,11 @@ jobs:
         # read-only runtime files
         (cd src && rsync -a --exclude='*.po' plugins language bgfx hash artwork "$C/Resources/")
 
-        # bundled SDL3 (universal), without Finder or AppleDouble leftovers
-        ditto --norsrc --noextattr --noqtn /Library/Frameworks/SDL3.framework "$C/Frameworks/SDL3.framework"
-
-        # rpath: only the bundled framework (lipo keeps each slice's rpaths;
-        # install_name_tool edits all slices at once)
-        BIN="$C/MacOS/hbmame"
-        for rp in $(otool -l "$BIN" | awk '/cmd LC_RPATH/{getline; getline; print $2}' | sort -u); do
-          install_name_tool -delete_rpath "$rp" "$BIN"
-        done
-        install_name_tool -add_rpath @executable_path/../Frameworks "$BIN"
-        otool -arch all -l "$BIN" | grep -A2 LC_RPATH
 
         # no .DS_Store, ._* files or extended attributes anywhere in the bundle
         find "$APP" \( -name '.DS_Store' -o -name '._*' \) -print -delete
         xattr -cr "$APP"
-        ls -la "$C/Frameworks/SDL3.framework"
+        ls -la "$C" "$C/MacOS"
 
     - name: Import signing certificate
       if: env.CAN_SIGN == 'true'
@@ -335,7 +286,6 @@ jobs:
       run: |
         C="$APP/Contents"
         if [ "$CAN_SIGN" = "true" ]; then
-          codesign --force --timestamp --options runtime --sign "$IDENTITY" "$C/Frameworks/SDL3.framework"
           # hbmame is the main executable: signing the bundle signs it, so the
           # entitlements go on the bundle signature
           codesign --force --timestamp --options runtime --sign "$IDENTITY" \
@@ -347,7 +297,7 @@ jobs:
         codesign --verify --deep --strict --verbose=2 "$APP"
         codesign -d --entitlements - "$C/MacOS/hbmame"
         lipo -archs "$C/MacOS/hbmame"
-        # smoke tests: SDL must load from inside the bundle, natively and under Rosetta
+        # smoke tests: the app must start natively and under Rosetta
         "$C/MacOS/hbmame" -version
         if arch -x86_64 /usr/bin/true 2>/dev/null; then
           arch -x86_64 "$C/MacOS/hbmame" -version
@@ -437,19 +387,22 @@ jobs:
         PRE=""
         [ "${{ inputs.prerelease }}" = "true" ] && PRE="--prerelease"
         cat > "$RUNNER_TEMP/notes.md" <<EOF
-        HBMAME $LABEL as a universal macOS app for **Apple Silicon and Intel Macs**, signed and notarized.
+        HBMAME $LABEL as a native universal macOS app for **Apple Silicon and Intel Macs**, signed and notarized.
 
         Built from ${{ inputs.repository }} @ \`${{ inputs.ref }}\` (commit $SRC_SHA).
 
         **Install:** open the installer package. It installs HBMAME to Applications and sets up
         \`~/Library/Application Support/hbmame\` with a full \`hbmame.ini\`. Requires macOS 13 or newer.
-        SDL3 is included, nothing else needs to be installed. Updating: simply run the new installer,
-        your settings are kept.
+        Nothing else needs to be installed. Updating: simply run the new installer, your settings are kept.
+
+        **Native macOS build:** this app uses macOS's own window, fullscreen, graphics (Metal), sound and
+        controller support instead of SDL. Fullscreen switches instantly, without a Space animation.
+        With bgfx shaders it can be somewhat slower than an SDL build in demanding games.
 
         - Put your ROMs into \`~/Library/Application Support/hbmame/roms\`, or point \`rompath\`
           in \`hbmame.ini\` to your ROM folder.
-        - The game list opens in a window; games run in fullscreen with macOS Game Mode.
-          (Prefer a fullscreen game list? Set \`window 0\` in \`hbmame.ini\`.)
+        - Controllers recognised by macOS work out of the box. For other USB pads or arcade sticks, set
+          *Joystick Input Provider* to \`macjoy\` (Tab menu, Input Device Options).
         - Frontends: use \`/Applications/HBMAME.app/Contents/MacOS/hbmame\` as the emulator.
         - Merged ROM sets: run *Audit media* once in the UI so clones appear under "Available".
         EOF

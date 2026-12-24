@@ -32,11 +32,11 @@ cd "$SUPPORT" || exit 0
 
 # 3. Full hbmame.ini, written once by HBMAME itself, never overwritten.
 #    Changed defaults: bgfx renderer (Metal), vsync and low input latency,
-#    crt-geom as the starting shader. window stays 1 (game list in a window).
-#    System paths point into the app.
+#    crt-geom as the starting shader, game list and games in fullscreen
+#    (window 0). System paths point into the app.
 if [ ! -f hbmame.ini ]; then
   had_plugin_ini=0; [ -f plugin.ini ] && had_plugin_ini=1
-  "$BIN" -createconfig -video bgfx -waitvsync -lowlatency \
+  "$BIN" -createconfig -nowindow -video bgfx -waitvsync -lowlatency \
     -bgfx_screen_chains crt-geom \
     -hashpath           "$RES/hash" \
     -pluginspath        "$RES/plugins" \
@@ -65,12 +65,9 @@ if [ ! -f hbmame.ini ]; then
   [ $had_plugin_ini = 0 ] && rm -f plugin.ini
 fi
 
-# 4. Game list in a window (window 1 in hbmame.ini), games in fullscreen
-#    with macOS Game Mode: every game also reads horizont.ini or
-#    vertical.ini, the game list never does. Created if missing.
-for f in horizont.ini vertical.ini; do
-  [ -f "$f" ] || print -r -- "window                    0" > "$f"
-done
+# horizont.ini and vertical.ini are no longer created (they were needed for
+# the SDL build's windowed game list). Files from an earlier install are kept,
+# like all your other settings.
 SETUP
 
 exit 0
